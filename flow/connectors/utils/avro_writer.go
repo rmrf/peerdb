@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"runtime/debug"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -107,6 +108,10 @@ func (p *peerDBOCFWriter) WriteRecordsToS3(
 		return AvroFile{}, fmt.Errorf("failed to create S3 client: %w", err)
 	}
 
+	// Check if we're using Aliyun OSS to handle multipart uploads differently
+	endpointUrl := s3Creds.GetEndpointURL()
+	isAliyunOSS := strings.Contains(endpointUrl, "aliyuncs.com")
+
 	r, w := io.Pipe()
 	defer r.Close()
 
@@ -131,29 +136,42 @@ func (p *peerDBOCFWriter) WriteRecordsToS3(
 		numRows, writeOcfError = p.WriteOCF(ctx, env, writer, typeConversions, numericTruncator)
 	}()
 
-	partSize, err := internal.PeerDBS3PartSize(ctx, env)
-	if err != nil {
-		return AvroFile{}, fmt.Errorf("could not get s3 part size config: %w", err)
-	}
-
-	// Create the uploader using the AWS SDK v2 manager
-	uploader := manager.NewUploader(s3svc, func(u *manager.Uploader) {
-		if partSize > 0 {
-			u.PartSize = partSize
-			if partSize > 256*1024*1024 {
-				u.Concurrency = 1
-			}
+	// For Aliyun OSS, use direct PutObject to avoid chunked encoding issues
+	if isAliyunOSS {
+		if _, err := s3svc.PutObject(ctx, &s3.PutObjectInput{
+			Bucket: aws.String(bucketName),
+			Key:    aws.String(key),
+			Body:   r,
+		}); err != nil {
+			s3Path := "s3://" + bucketName + "/" + key
+			logger.Error("failed to upload file", slog.Any("error", err), slog.String("s3_path", s3Path))
+			return AvroFile{}, fmt.Errorf("failed to upload file: %w", err)
 		}
-	})
+	} else {
+		partSize, err := internal.PeerDBS3PartSize(ctx, env)
+		if err != nil {
+			return AvroFile{}, fmt.Errorf("could not get s3 part size config: %w", err)
+		}
 
-	if _, err := uploader.Upload(ctx, &s3.PutObjectInput{
-		Bucket: aws.String(bucketName),
-		Key:    aws.String(key),
-		Body:   r,
-	}); err != nil {
-		s3Path := "s3://" + bucketName + "/" + key
-		logger.Error("failed to upload file", slog.Any("error", err), slog.String("s3_path", s3Path))
-		return AvroFile{}, fmt.Errorf("failed to upload file: %w", err)
+		// Create the uploader using the AWS SDK v2 manager for standard S3
+		uploader := manager.NewUploader(s3svc, func(u *manager.Uploader) {
+			if partSize > 0 {
+				u.PartSize = partSize
+				if partSize > 256*1024*1024 {
+					u.Concurrency = 1
+				}
+			}
+		})
+
+		if _, err := uploader.Upload(ctx, &s3.PutObjectInput{
+			Bucket: aws.String(bucketName),
+			Key:    aws.String(key),
+			Body:   r,
+		}); err != nil {
+			s3Path := "s3://" + bucketName + "/" + key
+			logger.Error("failed to upload file", slog.Any("error", err), slog.String("s3_path", s3Path))
+			return AvroFile{}, fmt.Errorf("failed to upload file: %w", err)
+		}
 	}
 
 	if writeOcfError != nil {
